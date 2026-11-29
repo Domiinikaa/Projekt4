@@ -10,37 +10,6 @@
 #include <type_traits>
 #include <utility>
 
-/*
- * PODZIAŁ PRACY (usunąć przed oddaniem)
- *
- * CZĘŚĆ WSPÓLNA – gotowa. To kontrakt między nami, zmieniamy tylko po
- * uzgodnieniu: type_list, is_strong_v, underlying_t, skill_access,
- * has_family_v, mixin<S> dostaje jako S silny typ.
- *
- * OSOBA A – „silnik” (sekcja A i klasa strong):
- *   1. full_list_t: spłaszczanie skills<...> (zagnieżdżone, puste),
- *      potem dokładanie zależności needs (kolejka, pomijanie tej samej
- *      umiejętności i tej samej rodziny, cykle dozwolone).
- *   2. static_assert z czytelnymi komunikatami: duplikat na jawnej liście,
- *      dwie umiejętności z tej samej rodziny na jawnej liście, brak mixin,
- *      accepts<T> == false.
- *   3. Ograniczenia na T (arytmetyczny / klasowy / wskaźnik; nie const,
- *      nie volatile, nie abstrakcyjny itd.).
- *   4. Sprawdzić sizeof, trywialną kopiowalność, constexpr konstruktorów.
- *
- * OSOBA B – umiejętności wbudowane (sekcja B):
- *   readable (gotowy, jako wzór), addable_with, scalable, equality_with,
- *   ordered_with, printable, hashable_with + std::hash, convertible_to,
- *   divisible_by. Do tego accepts tam, gdzie wymaga go treść.
- *
- * Dopóki A nie skończy, full_list_t niczego nie spłaszcza ani nie dokłada,
- * więc B testuje na płaskich listach, np. strong<int, struct t, readable>.
- * A testuje na zaślepkach B (mają już family i needs) albo na własnych
- * testowych umiejętnościach.
- */
-
-// ====================== CZĘŚĆ WSPÓLNA ======================
-
 template <typename T, typename Tag, typename... Skills> class strong;
 
 // Zestaw umiejętności; na liście jest równoważny swojej zawartości.
@@ -95,20 +64,188 @@ class skill_access {
 	}
 };
 
-// ====================== OSOBA A: SILNIK ======================
-
 namespace strong_detail {
 // Umiejętność Skill należy do rodziny F.
 template <typename Skill, typename F>
 concept of_family = requires { typename Skill::family; } &&
                     std::same_as<typename Skill::family, F>;
 
-// TODO(A): pełna lista umiejętności = spłaszczona jawna lista
-// + zależności. TYMCZASOWO zwraca listę bez zmian.
-template <typename... Skills> using full_list_t = type_list<Skills...>;
+// Łączy dowolną liczbę list typów w jedną, z zachowaniem kolejności.
+template <typename... Lists> struct concat;
 
-// TODO(A): walidacja list (static_assert) – najlepiej zanim
-// zostaną utworzone mixiny, żeby komunikaty były czytelne.
+template <> struct concat<> {
+	using type = type_list<>;
+};
+
+template <typename... Ts> struct concat<type_list<Ts...>> {
+	using type = type_list<Ts...>;
+};
+
+// Skleja dwie pierwsze listy i kontynuuje z resztą.
+template <typename... As, typename... Bs, typename... Rest>
+struct concat<type_list<As...>, type_list<Bs...>, Rest...>
+    : concat<type_list<As..., Bs...>, Rest...> {};
+
+template <typename... Lists> using concat_t = typename concat<Lists...>::type;
+
+// Zwykła umiejętność daje listę jednoelementową.
+template <typename Skill> struct flatten_one {
+	using type = type_list<Skill>;
+};
+
+// Zestaw daje swoją spłaszczoną zawartość (rekurencyjnie, więc
+// obsługuje zestawy zagnieżdżone; pusty zestaw daje pustą listę).
+template <typename... Skills> struct flatten_one<skills<Skills...>> {
+	using type = concat_t<typename flatten_one<Skills>::type...>;
+};
+
+// Jawna lista umiejętności: wszystkie zestawy zastąpione zawartością.
+template <typename... Skills>
+using flatten_t = concat_t<typename flatten_one<Skills>::type...>;
+
+// Umiejętności A i B mają rodzinę i jest to ta sama rodzina.
+template <typename A, typename B>
+concept same_family = requires { typename A::family; } &&
+                      of_family<B, typename A::family>;
+
+// Dwie różne umiejętności z tej samej rodziny (konflikt na jawnej liście).
+template <typename A, typename B>
+struct family_conflict
+    : std::bool_constant<!std::same_as<A, B> && same_family<A, B>> {};
+
+// Zależności umiejętności Skill jako spłaszczona lista; pusta, gdy
+// umiejętność nie ma aliasu needs.
+template <typename Skill> struct needs_of {
+	using type = type_list<>;
+};
+
+// needs jest pojedynczą umiejętnością albo zestawem skills<...>.
+template <typename Skill>
+    requires requires { typename Skill::needs; }
+struct needs_of<Skill> {
+	using type = typename flatten_one<typename Skill::needs>::type;
+};
+
+template <typename Skill> using needs_of_t = typename needs_of<Skill>::type;
+
+// Zależność Dep jest już zaspokojona przez listę: jest na niej ta sama
+// umiejętność albo umiejętność z tej samej rodziny.
+template <typename List, typename Dep> struct is_satisfied;
+
+template <typename... Skills, typename Dep>
+struct is_satisfied<type_list<Skills...>, Dep>
+    : std::bool_constant<((std::same_as<Skills, Dep> ||
+                           same_family<Skills, Dep>) ||
+                          ...)> {};
+
+// Dokłada do listy List zależności z kolejki Queue. Zaspokojoną zależność
+// pomijamy. Niezaspokojoną dopisujemy na koniec listy, a jej własne
+// zależności na koniec kolejki. Zależności cykliczne nie zapętlają
+// algorytmu, bo dopisana umiejętność jest już potem na liście.
+template <typename List, typename Queue> struct add_needs;
+
+// Pusta kolejka: lista jest gotowa.
+template <typename List> struct add_needs<List, type_list<>> {
+	using type = List;
+};
+
+template <typename... Skills, typename Dep, typename... Rest>
+    requires is_satisfied<type_list<Skills...>, Dep>::value
+struct add_needs<type_list<Skills...>, type_list<Dep, Rest...>>
+    : add_needs<type_list<Skills...>, type_list<Rest...>> {};
+
+template <typename... Skills, typename Dep, typename... Rest>
+    requires(!is_satisfied<type_list<Skills...>, Dep>::value)
+struct add_needs<type_list<Skills...>, type_list<Dep, Rest...>>
+    : add_needs<type_list<Skills..., Dep>,
+                concat_t<type_list<Rest...>, needs_of_t<Dep>>> {};
+
+// Jawna (spłaszczona) lista umiejętności uzupełniona o zależności.
+template <typename Explicit> struct complete_list;
+
+template <typename... Skills> struct complete_list<type_list<Skills...>> {
+	// Początkowa kolejka: zależności umiejętności z jawnej listy po kolei.
+	using type = typename add_needs<type_list<Skills...>,
+	                                concat_t<needs_of_t<Skills>...>>::type;
+};
+
+// Pełna lista umiejętności typu strong<T, Tag, Skills...>.
+template <typename... Skills>
+using full_list_t = typename complete_list<flatten_t<Skills...>>::type;
+
+// Dowolny typ do sprawdzenia, czy umiejętność ma szablon mixin.
+struct mixin_probe;
+
+template <typename Skill>
+concept has_mixin = requires { typename Skill::template mixin<mixin_probe>; };
+
+// Umiejętność obsługuje typ wartości T: nie ma szablonu accepts (wtedy
+// obsługuje każdy typ) albo accepts<T> jest prawdą.
+template <typename Skill, typename T>
+concept accepts_value = !requires { Skill::template accepts<T>; } ||
+                        Skill::template accepts<T>;
+
+// Żadna para elementów listy nie jest w relacji Related.
+template <template <typename, typename> class Related>
+consteval bool no_related_pair(type_list<>) {
+	return true;
+}
+
+template <template <typename, typename> class Related, typename First,
+          typename... Rest>
+consteval bool no_related_pair(type_list<First, Rest...>) {
+	return (!Related<First, Rest>::value && ...) &&
+	       no_related_pair<Related>(type_list<Rest...>{});
+}
+
+template <typename... Skills>
+consteval bool all_have_mixin(type_list<Skills...>) {
+	return (has_mixin<Skills> && ...);
+}
+
+template <typename T, typename... Skills>
+consteval bool all_accept(type_list<Skills...>) {
+	return (accepts_value<Skills, T> && ...);
+}
+
+// Sprawdza typ wartości T i listę umiejętności; udostępnia listę baz.
+// Sprawdzenia są tu, a nie w ciele klasy strong, bo klasy bazowe tworzone są
+// przed jej ciałem: komunikaty static_assert muszą się pojawić przed
+// błędami z tworzenia mixinów. Gdy lista jest błędna, lista baz jest
+// pusta, żeby błąd nie ciągnął za sobą kolejnych, mylących błędów.
+template <typename T, typename... Skills> struct validated_list {
+	static_assert(std::is_arithmetic_v<T> || std::is_class_v<T> ||
+	                  std::is_union_v<T> || std::is_pointer_v<T>,
+	              "strong: typ wartości musi być arytmetyczny, klasowy albo "
+	              "wskaźnikiem (nie referencją, funkcją, void ani tablicą)");
+	static_assert(!std::is_const_v<T> && !std::is_volatile_v<T>,
+	              "strong: typ wartości nie może mieć kwalifikatora const "
+	              "ani volatile");
+	static_assert(!std::is_abstract_v<T>,
+	              "strong: typ wartości nie może być klasą abstrakcyjną");
+
+	using explicit_list = flatten_t<Skills...>;
+	using full_list = full_list_t<Skills...>;
+
+	static constexpr bool distinct =
+	    no_related_pair<std::is_same>(explicit_list{});
+	static constexpr bool no_family_clash =
+	    no_related_pair<family_conflict>(explicit_list{});
+	static constexpr bool has_mixins = all_have_mixin(full_list{});
+	static constexpr bool accepted = all_accept<T>(full_list{});
+
+	static_assert(distinct, "strong: ta sama umiejętność występuje na "
+	                        "liście umiejętności więcej niż raz");
+	static_assert(no_family_clash, "strong: na liście umiejętności są dwie "
+	                               "różne umiejętności z tej samej rodziny");
+	static_assert(has_mixins, "strong: umiejętność nie ma szablonu klasy mixin");
+	static_assert(accepted, "strong: umiejętność nie obsługuje typu wartości "
+	                        "(accepts<T> jest fałszem)");
+
+	using type = std::conditional_t<
+	    distinct && no_family_clash && has_mixins && accepted, full_list,
+	    type_list<>>;
+};
 
 // Klasa bazowa dziedzicząca po mixinach wszystkich umiejętności z listy.
 template <typename S, typename List> struct mixin_bases;
@@ -131,7 +268,7 @@ struct list_has_family<type_list<Skills...>, F>
     : std::bool_constant<(of_family<Skills, F> || ...)> {};
 } // namespace strong_detail
 
-// Działa automatycznie, gdy full_list_t będzie gotowe.
+// Czy na pełnej liście umiejętności typu S jest umiejętność z rodziny F.
 template <typename S, typename F>
     requires is_strong_v<S>
 inline constexpr bool has_family_v = strong_detail::list_has_family<
@@ -140,9 +277,9 @@ inline constexpr bool has_family_v = strong_detail::list_has_family<
 
 template <typename T, typename Tag, typename... Skills>
 class strong
-    : public strong_detail::mixin_bases<strong<T, Tag, Skills...>,
-                                        strong_detail::full_list_t<Skills...>> {
-	// TODO(A): ograniczenia na T z czytelnymi komunikatami.
+    : public strong_detail::mixin_bases<
+          strong<T, Tag, Skills...>,
+          typename strong_detail::validated_list<T, Skills...>::type> {
   public:
 	using value_type = T;
 	using tag_type = Tag;
